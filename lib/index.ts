@@ -268,6 +268,7 @@ export default class OpenAiStream implements AudioStream {
   #canceledResponseIds = new Set<string>();
   #responseTextBuffer = new Map<string, string>();
   #ttsSpeakQueue: Promise<void> = Promise.resolve();
+  #ttsPlaybackGeneration = 0;
   #userSpeaking = false;
 
   constructor(
@@ -472,6 +473,22 @@ export default class OpenAiStream implements AudioStream {
     this.#logOperation("handleDtmf.complete");
   }
 
+  /**
+   * Stops the current assistant turn without marking the caller as actively
+   * speaking. This is for transports that perform their own VAD and need to
+   * interrupt an already-completed model response whose external TTS audio is
+   * still playing.
+   */
+  interruptAssistantOutput(reason = "manual-interrupt") {
+    this.#logOperation("interruptAssistantOutput", {
+      reason,
+      activeResponses: Array.from(this.#activeResponseIds),
+      hasExternalTts: Boolean(this.#tts),
+    });
+    this.#cancelActiveResponses();
+    this.#stopTtsPlayback(true);
+  }
+
   #setupEventListeners() {
     this.#logOperation("setupEventListeners");
     void this.#transform
@@ -544,6 +561,15 @@ export default class OpenAiStream implements AudioStream {
       hasBufferedText: Boolean(bufferedText),
     });
 
+    if (this.#canceledResponseIds.has(responseId)) {
+      this.#logOperation(
+        "handleResponseOutputItemDone.skippedCanceledResponse",
+        { responseId, outputIndex }
+      );
+      this.#clearResponse(responseId);
+      return;
+    }
+
     if (bufferedText && this.#tts) {
       this.#enqueueTtsSpeech(bufferedText);
     }
@@ -580,6 +606,14 @@ export default class OpenAiStream implements AudioStream {
       return;
     }
 
+    if (this.#canceledResponseIds.has(responseId)) {
+      this.#logOperation(
+        "handleAssistantTextDeltaEvent.skippedCanceledResponse",
+        { responseId }
+      );
+      return;
+    }
+
     const outputIndex = getOutputIndex(event);
     const key = this.#bufferKey(responseId, outputIndex);
     const previous = this.#responseTextBuffer.get(key) ?? "";
@@ -596,8 +630,7 @@ export default class OpenAiStream implements AudioStream {
       activeResponses: this.#activeResponseIds.size,
     });
     this.#userSpeaking = true;
-    this.#cancelActiveResponses();
-    this.#stopTtsPlayback(true);
+    this.interruptAssistantOutput("input-audio-speech-started");
   }
 
   #handleSpeechStopped() {
@@ -679,12 +712,20 @@ export default class OpenAiStream implements AudioStream {
       return;
     }
 
+    const playbackGeneration = this.#ttsPlaybackGeneration;
     this.#logOperation("enqueueTtsOperation.queue");
 
     this.#ttsSpeakQueue = this.#ttsSpeakQueue
       .then(async () => {
-        if (!this.#tts || this.#tts !== tts) {
-          this.#logOperation("enqueueTtsOperation.skipped");
+        if (
+          !this.#tts ||
+          this.#tts !== tts ||
+          playbackGeneration !== this.#ttsPlaybackGeneration
+        ) {
+          this.#logOperation("enqueueTtsOperation.skipped", {
+            playbackGeneration,
+            currentPlaybackGeneration: this.#ttsPlaybackGeneration,
+          });
           return;
         }
 
@@ -816,12 +857,14 @@ export default class OpenAiStream implements AudioStream {
 
     if (interruptQueue) {
       // Drop any queued speech and stop immediately so we do not talk over the user.
-      this.#ttsSpeakQueue = Promise.resolve();
-      void stopOperation(tts).catch((error) => {
-        this.#logOperation("stopTtsPlayback.immediateError", {
-          error: error instanceof Error ? error.message : String(error),
+      this.#ttsPlaybackGeneration += 1;
+      this.#ttsSpeakQueue = Promise.resolve()
+        .then(() => stopOperation(tts))
+        .catch((error) => {
+          this.#logOperation("stopTtsPlayback.immediateError", {
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
-      });
       return;
     }
 
@@ -1007,16 +1050,26 @@ export default class OpenAiStream implements AudioStream {
   }
 
   get #ulawTransform() {
-    return this.#transform.filter(isAudioDelta).map((data) => {
-      assertType(data, "object", "data");
-      assertHasProperty(data, "delta", "data");
-      assertType(data.delta, "string", "data.delta");
-      const buffer = Buffer.from(data.delta, "base64");
-      this.#logOperation("ulawTransform.chunk", {
-        byteLength: buffer.byteLength,
+    return this.#transform
+      .filter((data) => {
+        if (!isAudioDelta(data)) {
+          return false;
+        }
+        const responseId = getResponseIdFromData(
+          data as Record<string, unknown>
+        );
+        return !responseId || !this.#canceledResponseIds.has(responseId);
+      })
+      .map((data) => {
+        assertType(data, "object", "data");
+        assertHasProperty(data, "delta", "data");
+        assertType(data.delta, "string", "data.delta");
+        const buffer = Buffer.from(data.delta, "base64");
+        this.#logOperation("ulawTransform.chunk", {
+          byteLength: buffer.byteLength,
+        });
+        return buffer;
       });
-      return buffer;
-    });
   }
 
   async #getSessionUpdatedEvent() {

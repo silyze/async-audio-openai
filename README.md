@@ -171,7 +171,7 @@ wire.forEach((frame) => {
 | `handleDtmf(dtmfStream, signal)`        | `Promise<void>`                                  | Converts DTMF digits into system messages.                                   |
 | `update(config, tools, [tts])`          | `Promise<void>`                                  | Hot-update session (voice, temp, tools). If `tts` provided → text-only mode. |
 | `flush()`                               | `Promise<void>`                                  | Commit input audio buffer (needed if server-VAD is disabled).                |
-| `cancelResponse()` _(optional)_         | `Promise<void>`                                  | Interrupt current assistant output and stop TTS.                             |
+| `interruptAssistantOutput(reason?)`     | `void`                                           | Interrupt current assistant output and discard queued external-TTS audio.    |
 | `close()`                               | `Promise<void>`                                  | Gracefully closes stream, socket, and TTS.                                   |
 | `static create(key, cfg, tools, [tts])` | `Promise<{stream, socket}>`                      | Opens the WS & performs initial `session.update`.                            |
 | `static from(ws)`                       | `Promise<OpenAiStream>`                          | Wrap an **existing** WebSocket.                                              |
