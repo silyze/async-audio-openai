@@ -151,11 +151,15 @@ const isInputSpeechStarted = (data: unknown) =>
   "type" in data &&
   data.type === "input_audio_buffer.speech_started";
 
+// A manual `input_audio_buffer.commit` ends the caller's turn without a
+// `speech_stopped` event, so `committed` must also clear the speaking state.
+// Otherwise every later reply is dropped as if the caller were still talking.
 const isInputSpeechStopped = (data: unknown) =>
   typeof data === "object" &&
   data !== null &&
   "type" in data &&
-  data.type === "input_audio_buffer.speech_stopped";
+  (data.type === "input_audio_buffer.speech_stopped" ||
+    data.type === "input_audio_buffer.committed");
 
 function getResponseIdFromData(
   data: Record<string, unknown>,
@@ -270,6 +274,7 @@ export default class OpenAiStream implements AudioStream {
   #ttsSpeakQueue: Promise<void> = Promise.resolve();
   #ttsPlaybackGeneration = 0;
   #userSpeaking = false;
+  #interruptOnSpeechStarted = true;
 
   constructor(
     stream: AsyncStream<JsonValue>,
@@ -405,8 +410,18 @@ export default class OpenAiStream implements AudioStream {
     this.#logOperation("write.complete");
   }
 
+  /**
+   * Whether a Realtime `speech_started` event stops assistant output. Turn
+   * it off when the caller must not cut off audio that is already playing.
+   */
+  setInterruptOnSpeechStarted(enabled: boolean) {
+    this.#interruptOnSpeechStarted = enabled;
+  }
+
   async flush(): Promise<void> {
     this.#logOperation("flush");
+    // Committing ends the caller's turn; see isInputSpeechStopped.
+    this.#userSpeaking = false;
     await this.#stream.write({ type: "input_audio_buffer.commit" });
     this.#logOperation("flush.complete");
   }
@@ -630,6 +645,10 @@ export default class OpenAiStream implements AudioStream {
       activeResponses: this.#activeResponseIds.size,
     });
     this.#userSpeaking = true;
+    if (!this.#interruptOnSpeechStarted) {
+      this.#logOperation("handleSpeechStarted.interruptionDisabled");
+      return;
+    }
     this.interruptAssistantOutput("input-audio-speech-started");
   }
 
